@@ -15,6 +15,7 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
+from typing import NamedTuple
 
 import gi
 
@@ -23,7 +24,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 
 APP_ID = "visormd"
 PAGE_BG_LIGHT = "#fcfbf8"
@@ -35,29 +36,33 @@ MIN_ZOOM = 0.25
 MAX_ZOOM = 3.0
 ZOOM_STEP = 1.1
 
-KEY_COMMANDS = {
+# JavaScript owns command semantics. This maps only the non-printable GDK
+# keyvals to DOM key names; printable keys derive from their Unicode value.
+SPECIAL_KEYS = {
     Gdk.KEY_Up: "ArrowUp",
     Gdk.KEY_Down: "ArrowDown",
     Gdk.KEY_Page_Up: "PageUp",
     Gdk.KEY_Page_Down: "PageDown",
     Gdk.KEY_Home: "Home",
     Gdk.KEY_End: "End",
-    Gdk.KEY_space: " ",
-    Gdk.KEY_i: "i",
-    Gdk.KEY_I: "I",
-    Gdk.KEY_plus: "+",
-    Gdk.KEY_equal: "=",
-    Gdk.KEY_KP_Add: "+",
-    Gdk.KEY_minus: "-",
-    Gdk.KEY_underscore: "_",
-    Gdk.KEY_KP_Subtract: "-",
-    Gdk.KEY_0: "0",
-    Gdk.KEY_KP_0: "0",
-    Gdk.KEY_w: "w",
-    Gdk.KEY_W: "W",
-    Gdk.KEY_h: "h",
-    Gdk.KEY_H: "H",
 }
+
+
+def command_for_key(keyval: int) -> str | None:
+    special = SPECIAL_KEYS.get(keyval)
+    if special is not None:
+        return special
+    code = Gdk.keyval_to_unicode(keyval)
+    if not code:
+        return None
+    char = chr(code)
+    return char if char.isprintable() else None
+
+
+class Source(NamedTuple):
+    text: str
+    path: Path | None
+    title: str
 
 CMARK_ARGS = [
     "cmark-gfm",
@@ -72,7 +77,7 @@ CMARK_ARGS = [
 
 CSS = """
 :root {
-  --bg: #fcfbf8;
+  --bg: __BG_LIGHT__;
   --fg: #17181a;
   --muted: #62646a;
   --rule: #e2e0da;
@@ -81,7 +86,7 @@ CSS = """
   --underline: rgba(18, 87, 168, 0.32);
 }
 html.dark {
-  --bg: #0f1011;
+  --bg: __BG_DARK__;
   --fg: #e8e6e1;
   --muted: #9b9da2;
   --rule: #2a2c2f;
@@ -249,10 +254,11 @@ JS = """
 (() => {
   const root = document.documentElement;
 
-  const post = (msg) => {
+  const post = (message) => {
     if (window.webkit && window.webkit.messageHandlers &&
         window.webkit.messageHandlers.visormd) {
-      window.webkit.messageHandlers.visormd.postMessage(msg);
+      window.webkit.messageHandlers.visormd.postMessage(
+        JSON.stringify(message));
     }
   };
 
@@ -281,20 +287,19 @@ JS = """
     } else if (key === "End") {
       window.scrollTo(0, document.body.scrollHeight);
     } else if (key === "i" || key === "I") {
-      root.classList.toggle("dark");
+      const dark = root.classList.toggle("dark");
+      post({ action: "theme", dark });
     } else if (key === "+" || key === "=") {
-      post("zoom-in");
+      post({ action: "zoom", direction: "in" });
     } else if (key === "-" || key === "_") {
-      post("zoom-out");
+      post({ action: "zoom", direction: "out" });
     } else if (key === "0") {
       root.classList.remove("wide");
-      post("zoom-reset");
+      post({ action: "zoom", direction: "reset" });
     } else if (key === "w" || key === "W") {
       root.classList.toggle("wide");
     } else if (key === "h" || key === "H") {
-      post("fit-height");
-    } else if (key === "q" || key === "Escape") {
-      post("quit");
+      post({ action: "fit-height" });
     } else {
       handled = false;
     }
@@ -325,7 +330,7 @@ JS = """
       return;
     }
     event.preventDefault();
-    post("open " + anchor.href);
+    post({ action: "open", url: anchor.href });
   });
 })();
 """
@@ -383,11 +388,14 @@ def render_markdown(text: str) -> str:
 
 def build_page(rendered: str, title: str, dark: bool) -> str:
     theme = "dark" if dark else ""
-    css = CSS.replace("__FONT_SIZE__", str(DEFAULT_FONT_SIZE))
-    js = JS
+    css = (
+        CSS.replace("__FONT_SIZE__", str(DEFAULT_FONT_SIZE))
+        .replace("__BG_LIGHT__", PAGE_BG_LIGHT)
+        .replace("__BG_DARK__", PAGE_BG_DARK)
+    )
     return (
         "<!DOCTYPE html>\n"
-        '<html lang="es" class="' + theme + '">\n'
+        '<html class="' + theme + '">\n'
         "<head>\n"
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
@@ -396,7 +404,7 @@ def build_page(rendered: str, title: str, dark: bool) -> str:
         "</head>\n"
         "<body>\n"
         f"<article>\n{rendered}\n</article>\n"
-        f"<script>{js}</script>\n"
+        f"<script>{JS}</script>\n"
         "</body>\n"
         "</html>\n"
     )
@@ -436,13 +444,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def read_source(arg: str | None) -> tuple[str, Path | None, str]:
+def read_source(arg: str | None) -> Source:
     if arg is None or arg == "-":
         if arg is None and sys.stdin.isatty():
             sys.exit("visormd: missing file (or pipe Markdown via stdin). "
                      "Try: visormd --help")
         data = sys.stdin.buffer.read()
-        return data.decode("utf-8", "replace").lstrip("\ufeff"), None, "stdin"
+        return Source(data.decode("utf-8", "replace").lstrip("\ufeff"),
+                      None, "stdin")
 
     path = Path(arg).expanduser()
     if path.is_dir():
@@ -458,7 +467,8 @@ def read_source(arg: str | None) -> tuple[str, Path | None, str]:
         data = path.read_bytes()
     except OSError as exc:
         sys.exit(f"visormd: could not read {path}: {exc}")
-    return data.decode("utf-8", "replace").lstrip("\ufeff"), path.resolve(), path.name
+    return Source(data.decode("utf-8", "replace").lstrip("\ufeff"),
+                  path.resolve(), path.name)
 
 
 OPENABLE_URI_PREFIXES = ("http://", "https://", "mailto:", "file://")
@@ -466,6 +476,10 @@ OPENABLE_URI_PREFIXES = ("http://", "https://", "mailto:", "file://")
 
 def is_openable_uri(uri: str) -> bool:
     return uri.startswith(OPENABLE_URI_PREFIXES)
+
+
+def directory_base_uri(directory: Path) -> str:
+    return directory.as_uri().rstrip("/") + "/"
 
 
 def open_external(uri: str) -> None:
@@ -485,9 +499,12 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
     view.load_html(page, base_uri)
     view.set_zoom_level(1.0)
 
-    background = Gdk.RGBA()
-    background.parse(PAGE_BG_DARK if dark else PAGE_BG_LIGHT)
-    view.set_background_color(background)
+    def set_view_background(is_dark: bool) -> None:
+        color = Gdk.RGBA()
+        color.parse(PAGE_BG_DARK if is_dark else PAGE_BG_LIGHT)
+        view.set_background_color(color)
+
+    set_view_background(dark)
 
     settings = view.get_settings()
     settings.set_enable_developer_extras(False)
@@ -496,20 +513,28 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
     settings.set_enable_media(False)
 
     def on_script_message(_manager, result) -> None:
-        message = result.get_js_value().to_string() or ""
-        if message == "quit":
-            Gtk.main_quit()
-        elif message == "zoom-in":
-            set_zoom(view.get_zoom_level() * ZOOM_STEP)
-        elif message == "zoom-out":
-            set_zoom(view.get_zoom_level() / ZOOM_STEP)
-        elif message == "zoom-reset":
-            set_zoom(1.0)
-        elif message == "fit-height":
+        try:
+            message = json.loads(result.get_js_value().to_string() or "")
+        except (TypeError, ValueError):
+            return
+        if not isinstance(message, dict):
+            return
+        action = message.get("action")
+        if action == "zoom":
+            direction = message.get("direction")
+            if direction == "in":
+                set_zoom(view.get_zoom_level() * ZOOM_STEP)
+            elif direction == "out":
+                set_zoom(view.get_zoom_level() / ZOOM_STEP)
+            elif direction == "reset":
+                set_zoom(1.0)
+        elif action == "fit-height":
             eval_js("window.scrollTo(0, 0)")
             fit_height()
-        elif message.startswith("open "):
-            open_external(message[5:].strip())
+        elif action == "theme":
+            set_view_background(bool(message.get("dark")))
+        elif action == "open":
+            open_external(str(message.get("url", "")))
 
     def eval_js(script: str, callback=None) -> None:
         def on_done(webview, result, _user_data) -> None:
@@ -576,12 +601,16 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
         return False
 
     def on_key_press(_widget, event) -> bool:
+        if event.state & (Gdk.ModifierType.CONTROL_MASK
+                          | Gdk.ModifierType.MOD1_MASK
+                          | Gdk.ModifierType.META_MASK):
+            return False
         if event.keyval in (Gdk.KEY_q, Gdk.KEY_Escape):
             Gtk.main_quit()
             return True
         if view.has_focus():
             return False
-        command = KEY_COMMANDS.get(event.keyval)
+        command = command_for_key(event.keyval)
         if command is None:
             return False
         shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
@@ -620,20 +649,18 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    text, source, name = read_source(args.file)
-    rendered = render_markdown(text)
-    page = build_page(rendered, name, args.dark)
-    if source is not None:
-        base_uri = source.parent.as_uri().rstrip("/") + "/"
-    else:
-        base_uri = Path.cwd().as_uri().rstrip("/") + "/"
+    source = read_source(args.file)
+    rendered = render_markdown(source.text)
+    page = build_page(rendered, source.title, args.dark)
+    directory = source.path.parent if source.path is not None else Path.cwd()
+    base_uri = directory_base_uri(directory)
 
     GLib.set_prgname(APP_ID)
     GLib.set_application_name(APP_ID)
     Gdk.set_program_class(APP_ID)
     Gtk.init([])
 
-    build_window(page, base_uri, name, args.dark)
+    build_window(page, base_uri, source.title, args.dark)
     Gtk.main()
     return 0
 
