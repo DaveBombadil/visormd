@@ -39,7 +39,7 @@ En otras distribuciones, instala los paquetes equivalentes de Gtk 3, WebKit2GTK
 ## Instalación
 
 ```sh
-git clone https://github.com/TU_USUARIO/visormd.git
+git clone https://github.com/DaveBombadil/visormd.git
 cd visormd
 make install          # copia el ejecutable a ~/.local/bin
 ```

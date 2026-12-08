@@ -39,7 +39,7 @@ and `cmark-gfm` packages. Package names vary by distribution.
 ## Installation
 
 ```sh
-git clone https://github.com/YOUR_USERNAME/visormd.git
+git clone https://github.com/DaveBombadil/visormd.git
 cd visormd
 make install          # copies the executable to ~/.local/bin
 ```
