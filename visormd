@@ -23,7 +23,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
 
-__version__ = "1.4"
+__version__ = "1.4.1"
 
 APP_ID = "visormd"
 PAGE_BG_LIGHT = "#fcfbf8"
@@ -62,7 +62,6 @@ KEY_COMMANDS = {
 CMARK_ARGS = [
     "cmark-gfm",
     "--unsafe",
-    "--smart",
     "-e", "tagfilter",
     "-e", "footnotes",
     "-e", "table",
@@ -338,9 +337,8 @@ TAG_RE = re.compile(r"<[^>]*>")
 def slugify(text: str) -> str:
     value = text.strip().lower()
     value = re.sub(r"[^\w\s-]", "", value)
-    value = re.sub(r"\s+", "-", value)
-    value = re.sub(r"-{2,}", "-", value)
-    return value.strip("-") or "seccion"
+    value = re.sub(r"\s", "-", value)
+    return value or "section"
 
 
 def add_heading_ids(rendered: str) -> str:
@@ -463,8 +461,15 @@ def read_source(arg: str | None) -> tuple[str, Path | None, str]:
     return data.decode("utf-8", "replace").lstrip("\ufeff"), path.resolve(), path.name
 
 
+OPENABLE_URI_PREFIXES = ("http://", "https://", "mailto:", "file://")
+
+
+def is_openable_uri(uri: str) -> bool:
+    return uri.startswith(OPENABLE_URI_PREFIXES)
+
+
 def open_external(uri: str) -> None:
-    if uri.startswith(("http://", "https://", "mailto:")):
+    if is_openable_uri(uri):
         webbrowser.open(uri)
 
 
@@ -557,7 +562,7 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
         action = decision.get_navigation_action()
         uri = action.get_request().get_uri() or ""
         if (action.get_navigation_type() == WebKit2.NavigationType.LINK_CLICKED
-                and uri.startswith(("http://", "https://", "mailto:"))):
+                and is_openable_uri(uri)):
             open_external(uri)
             return True
         return False
