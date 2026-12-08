@@ -25,7 +25,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
 
-__version__ = "1.4.2"
+__version__ = "1.4.3"
 
 APP_ID = "visormd"
 PAGE_BG_LIGHT = "#fcfbf8"
@@ -370,6 +370,15 @@ JS = """
   window.addEventListener("keydown", (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (handleCommand(event.key, event.shiftKey)) event.preventDefault();
+  }, { passive: false });
+
+  // WebKitGTK can stop native wheel scrolling after the window loses focus
+  // even while wheel events keep arriving. Scroll explicitly so the viewer
+  // still responds to an inactive window's wheel or trackpad.
+  window.addEventListener("wheel", (event) => {
+    if (event.ctrlKey) return;
+    event.preventDefault();
+    window.scrollBy(0, event.deltaY);
   }, { passive: false });
 
   document.addEventListener("click", (event) => {
