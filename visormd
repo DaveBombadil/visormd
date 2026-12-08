@@ -14,8 +14,9 @@ import re
 import subprocess
 import sys
 import webbrowser
+from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import gi
 
@@ -63,6 +64,57 @@ class Source(NamedTuple):
     text: str
     path: Path | None
     title: str
+
+
+Direction = Literal["in", "out", "reset"]
+
+
+@dataclass(frozen=True)
+class Zoom:
+    direction: Direction
+
+
+@dataclass(frozen=True)
+class FitHeight:
+    pass
+
+
+@dataclass(frozen=True)
+class Theme:
+    dark: bool
+
+
+@dataclass(frozen=True)
+class Open:
+    url: str
+
+
+Command = Zoom | FitHeight | Theme | Open
+
+
+def decode_message(raw: str) -> Command | None:
+    try:
+        message = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(message, dict):
+        return None
+    action = message.get("action")
+    if action == "zoom":
+        direction = message.get("direction")
+        if direction in ("in", "out", "reset"):
+            return Zoom(direction)
+    elif action == "fit-height":
+        return FitHeight()
+    elif action == "theme":
+        dark = message.get("dark")
+        if isinstance(dark, bool):
+            return Theme(dark)
+    elif action == "open":
+        url = message.get("url")
+        if isinstance(url, str):
+            return Open(url)
+    return None
 
 CMARK_ARGS = [
     "cmark-gfm",
@@ -487,56 +539,74 @@ def open_external(uri: str) -> None:
         webbrowser.open(uri)
 
 
-def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window:
-    manager = WebKit2.UserContentManager()
-    manager.register_script_message_handler(APP_ID)
+class Viewer:
+    """A GTK window whose implementation owns the page and its commands."""
 
-    window = Gtk.Window(title=title)
-    window.set_default_size(WINDOW_WIDTH, WINDOW_HEIGHT)
-    window.set_position(Gtk.WindowPosition.CENTER)
+    def __init__(self, page: str, base_uri: str, title: str, dark: bool) -> None:
+        self.dark = dark
+        self._manager = WebKit2.UserContentManager()
+        self._manager.register_script_message_handler(APP_ID)
 
-    view = WebKit2.WebView.new_with_user_content_manager(manager)
-    view.load_html(page, base_uri)
-    view.set_zoom_level(1.0)
+        self.window = Gtk.Window(title=title)
+        self.window.set_default_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+        self.window.set_position(Gtk.WindowPosition.CENTER)
 
-    def set_view_background(is_dark: bool) -> None:
+        self.view = WebKit2.WebView.new_with_user_content_manager(self._manager)
+        self.view.load_html(page, base_uri)
+        self.view.set_zoom_level(1.0)
+        self._set_background(dark)
+
+        settings = self.view.get_settings()
+        settings.set_enable_developer_extras(False)
+        settings.set_enable_back_forward_navigation_gestures(False)
+        settings.set_javascript_can_open_windows_automatically(False)
+        settings.set_enable_media(False)
+
+        self._manager.connect(
+            f"script-message-received::{APP_ID}", self._on_script_message
+        )
+        self.view.connect("decide-policy", self._on_decide_policy)
+        self.view.connect("context-menu", self._on_context_menu)
+        self.view.connect("load-changed", self._on_load_changed)
+        self.window.add(self.view)
+        self.window.connect("key-press-event", self._on_key_press)
+        self.window.connect("focus-in-event", self._on_focus_in)
+        self.window.connect("destroy", Gtk.main_quit)
+
+        self.window.show_all()
+        self.window.present()
+        self._focus_document()
+        GLib.timeout_add(120, self._focus_document)
+
+    def apply(self, command: Command) -> None:
+        match command:
+            case Zoom(direction):
+                if direction == "in":
+                    self._set_zoom(self.view.get_zoom_level() * ZOOM_STEP)
+                elif direction == "out":
+                    self._set_zoom(self.view.get_zoom_level() / ZOOM_STEP)
+                else:
+                    self._set_zoom(1.0)
+            case FitHeight():
+                self._eval_js("window.scrollTo(0, 0)")
+                self._fit_height()
+            case Theme(dark):
+                self._set_background(dark)
+            case Open(url):
+                open_external(url)
+
+    def _set_background(self, is_dark: bool) -> None:
+        self.dark = is_dark
         color = Gdk.RGBA()
         color.parse(PAGE_BG_DARK if is_dark else PAGE_BG_LIGHT)
-        view.set_background_color(color)
+        self.view.set_background_color(color)
 
-    set_view_background(dark)
+    def _on_script_message(self, _manager, result) -> None:
+        command = decode_message(result.get_js_value().to_string() or "")
+        if command is not None:
+            self.apply(command)
 
-    settings = view.get_settings()
-    settings.set_enable_developer_extras(False)
-    settings.set_enable_back_forward_navigation_gestures(False)
-    settings.set_javascript_can_open_windows_automatically(False)
-    settings.set_enable_media(False)
-
-    def on_script_message(_manager, result) -> None:
-        try:
-            message = json.loads(result.get_js_value().to_string() or "")
-        except (TypeError, ValueError):
-            return
-        if not isinstance(message, dict):
-            return
-        action = message.get("action")
-        if action == "zoom":
-            direction = message.get("direction")
-            if direction == "in":
-                set_zoom(view.get_zoom_level() * ZOOM_STEP)
-            elif direction == "out":
-                set_zoom(view.get_zoom_level() / ZOOM_STEP)
-            elif direction == "reset":
-                set_zoom(1.0)
-        elif action == "fit-height":
-            eval_js("window.scrollTo(0, 0)")
-            fit_height()
-        elif action == "theme":
-            set_view_background(bool(message.get("dark")))
-        elif action == "open":
-            open_external(str(message.get("url", "")))
-
-    def eval_js(script: str, callback=None) -> None:
+    def _eval_js(self, script: str, callback=None) -> None:
         def on_done(webview, result, _user_data) -> None:
             try:
                 value = webview.evaluate_javascript_finish(result)
@@ -545,12 +615,12 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
             if callback is not None and value is not None:
                 callback(value.to_string())
 
-        view.evaluate_javascript(script, -1, None, None, None, on_done, None)
+        self.view.evaluate_javascript(script, -1, None, None, None, on_done, None)
 
-    def set_zoom(level: float) -> None:
-        view.set_zoom_level(max(MIN_ZOOM, min(MAX_ZOOM, level)))
+    def _set_zoom(self, level: float) -> None:
+        self.view.set_zoom_level(max(MIN_ZOOM, min(MAX_ZOOM, level)))
 
-    def fit_height(attempt: int = 0) -> None:
+    def _fit_height(self, attempt: int = 0) -> None:
         script = (
             "(() => {"
             " const a = document.querySelector('article');"
@@ -562,26 +632,28 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
             "})()"
         )
 
-        def apply(raw: str) -> None:
+        def apply_measure(raw: str) -> None:
             try:
                 viewport, content = json.loads(raw)
             except (TypeError, ValueError):
                 return
             if content <= 0:
                 return
-            current = view.get_zoom_level()
+            current = self.view.get_zoom_level()
             if content <= viewport or current <= MIN_ZOOM:
                 return
             target = max(MIN_ZOOM, current * (viewport / content))
             if target >= current - 0.005:
                 return
-            set_zoom(target)
+            self._set_zoom(target)
             if attempt < 3:
-                GLib.timeout_add(140, lambda: fit_height(attempt + 1))
+                GLib.timeout_add(
+                    140, lambda: self._fit_height(attempt + 1)
+                )
 
-        eval_js(script, apply)
+        self._eval_js(script, apply_measure)
 
-    def on_decide_policy(_view, decision, decision_type) -> bool:
+    def _on_decide_policy(self, _view, decision, decision_type) -> bool:
         if decision_type != WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
             return False
         action = decision.get_navigation_action()
@@ -592,15 +664,15 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
             return True
         return False
 
-    def on_context_menu(_view, _menu, _event) -> bool:
+    def _on_context_menu(self, _view, _menu, _event) -> bool:
         return True
 
-    def focus_document() -> bool:
-        window.set_focus(view)
-        view.grab_focus()
+    def _focus_document(self) -> bool:
+        self.window.set_focus(self.view)
+        self.view.grab_focus()
         return False
 
-    def on_key_press(_widget, event) -> bool:
+    def _on_key_press(self, _widget, event) -> bool:
         if event.state & (Gdk.ModifierType.CONTROL_MASK
                           | Gdk.ModifierType.MOD1_MASK
                           | Gdk.ModifierType.META_MASK):
@@ -608,43 +680,27 @@ def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window
         if event.keyval in (Gdk.KEY_q, Gdk.KEY_Escape):
             Gtk.main_quit()
             return True
-        if view.has_focus():
+        if self.view.has_focus():
             return False
         command = command_for_key(event.keyval)
         if command is None:
             return False
         shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
-        focus_document()
-        eval_js(
+        self._focus_document()
+        self._eval_js(
             "window.visormdCommand(" + json.dumps(command) + ", "
             + ("true" if shift else "false") + ")"
         )
         return True
 
-    def on_focus_in(_widget, _event) -> bool:
-        focus_document()
-        GLib.timeout_add(80, focus_document)
+    def _on_focus_in(self, _widget, _event) -> bool:
+        self._focus_document()
+        GLib.timeout_add(80, self._focus_document)
         return False
 
-    def on_load_changed(_view, event) -> None:
+    def _on_load_changed(self, _view, event) -> None:
         if event == WebKit2.LoadEvent.FINISHED:
-            focus_document()
-
-    manager.connect(f"script-message-received::{APP_ID}", on_script_message)
-    view.connect("decide-policy", on_decide_policy)
-    view.connect("context-menu", on_context_menu)
-    view.connect("load-changed", on_load_changed)
-
-    window.add(view)
-    window.connect("key-press-event", on_key_press)
-    window.connect("focus-in-event", on_focus_in)
-    window.connect("destroy", Gtk.main_quit)
-
-    window.show_all()
-    window.present()
-    focus_document()
-    GLib.timeout_add(120, focus_document)
-    return window
+            self._focus_document()
 
 
 def main(argv: list[str]) -> int:
@@ -660,7 +716,7 @@ def main(argv: list[str]) -> int:
     Gdk.set_program_class(APP_ID)
     Gtk.init([])
 
-    build_window(page, base_uri, source.title, args.dark)
+    viewer = Viewer(page, base_uri, source.title, args.dark)
     Gtk.main()
     return 0
 
