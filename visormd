@@ -66,6 +66,10 @@ class Source(NamedTuple):
     title: str
 
 
+class VisormdError(Exception):
+    """A user-facing failure that main turns into an exit code."""
+
+
 Direction = Literal["in", "out", "reset"]
 
 
@@ -424,13 +428,13 @@ def render_markdown(text: str) -> str:
             check=False,
         )
     except FileNotFoundError:
-        sys.exit(
-            "visormd: cmark-gfm is missing.\n"
+        raise VisormdError(
+            "cmark-gfm is missing.\n"
             "Install it with your package manager "
             "(Arch: sudo pacman -S cmark-gfm)."
-        )
+        ) from None
     if proc.returncode != 0:
-        sys.exit(f"visormd: cmark-gfm failed: {proc.stderr.strip()}")
+        raise VisormdError(f"cmark-gfm failed: {proc.stderr.strip()}")
     rendered = proc.stdout
     rendered = add_heading_ids(rendered)
     rendered = rendered.replace("<table>", '<div class="table-wrap"><table>')
@@ -499,8 +503,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def read_source(arg: str | None) -> Source:
     if arg is None or arg == "-":
         if arg is None and sys.stdin.isatty():
-            sys.exit("visormd: missing file (or pipe Markdown via stdin). "
-                     "Try: visormd --help")
+            raise VisormdError(
+                "missing file (or pipe Markdown via stdin). "
+                "Try: visormd --help"
+            )
         data = sys.stdin.buffer.read()
         return Source(data.decode("utf-8", "replace").lstrip("\ufeff"),
                       None, "stdin")
@@ -511,14 +517,15 @@ def read_source(arg: str | None) -> Source:
         if candidate.is_file():
             path = candidate
         else:
-            sys.exit(f"visormd: {path} is a directory "
-                     "(it does not contain README.md)")
+            raise VisormdError(
+                f"{path} is a directory (it does not contain README.md)"
+            )
     if not path.is_file():
-        sys.exit(f"visormd: file not found: {path}")
+        raise VisormdError(f"file not found: {path}")
     try:
         data = path.read_bytes()
     except OSError as exc:
-        sys.exit(f"visormd: could not read {path}: {exc}")
+        raise VisormdError(f"could not read {path}: {exc}") from exc
     return Source(data.decode("utf-8", "replace").lstrip("\ufeff"),
                   path.resolve(), path.name)
 
@@ -705,8 +712,12 @@ class Viewer:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    source = read_source(args.file)
-    rendered = render_markdown(source.text)
+    try:
+        source = read_source(args.file)
+        rendered = render_markdown(source.text)
+    except VisormdError as exc:
+        print(f"visormd: {exc}", file=sys.stderr)
+        return 1
     page = build_page(rendered, source.title, args.dark)
     directory = source.path.parent if source.path is not None else Path.cwd()
     base_uri = directory_base_uri(directory)

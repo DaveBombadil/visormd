@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader(
@@ -133,6 +137,48 @@ class UriAndSourceTests(unittest.TestCase):
         self.assertEqual(source.path, path.resolve())
         self.assertEqual(source.title, "doc.md")
         self.assertIsInstance(source, visormd.Source)
+
+
+class ErrorSeamTests(unittest.TestCase):
+    def test_read_source_missing_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing.md"
+            with self.assertRaises(visormd.VisormdError) as caught:
+                visormd.read_source(str(path))
+        self.assertIn("file not found", str(caught.exception))
+
+    def test_read_source_directory_without_readme_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(visormd.VisormdError) as caught:
+                visormd.read_source(directory)
+        self.assertIn("is a directory", str(caught.exception))
+
+    def test_render_markdown_missing_cmark_raises(self) -> None:
+        with mock.patch.object(
+            visormd.subprocess, "run", side_effect=FileNotFoundError
+        ):
+            with self.assertRaises(visormd.VisormdError) as caught:
+                visormd.render_markdown("# x")
+        self.assertIn("cmark-gfm is missing", str(caught.exception))
+
+    def test_render_markdown_failure_raises(self) -> None:
+        failed = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="boom"
+        )
+        with mock.patch.object(visormd.subprocess, "run", return_value=failed):
+            with self.assertRaises(visormd.VisormdError) as caught:
+                visormd.render_markdown("# x")
+        self.assertIn("cmark-gfm failed: boom", str(caught.exception))
+
+    def test_main_turns_error_into_message_and_code(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing.md"
+            stderr = StringIO()
+            with redirect_stderr(stderr):
+                code = visormd.main([str(path)])
+        self.assertEqual(code, 1)
+        self.assertTrue(stderr.getvalue().startswith("visormd: "))
+        self.assertIn("file not found", stderr.getvalue())
 
 
 class BuildPageTests(unittest.TestCase):
