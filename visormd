@@ -23,7 +23,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
 
-__version__ = "1.3"
+__version__ = "1.4"
 
 APP_ID = "visormd"
 PAGE_BG_LIGHT = "#fcfbf8"
@@ -370,11 +370,12 @@ def render_markdown(text: str) -> str:
         )
     except FileNotFoundError:
         sys.exit(
-            "visormd: falta cmark-gfm.\n"
-            "Instálalo con: sudo pacman -S cmark-gfm"
+            "visormd: cmark-gfm is missing.\n"
+            "Install it with your package manager "
+            "(Arch: sudo pacman -S cmark-gfm)."
         )
     if proc.returncode != 0:
-        sys.exit(f"visormd: cmark-gfm falló: {proc.stderr.strip()}")
+        sys.exit(f"visormd: cmark-gfm failed: {proc.stderr.strip()}")
     rendered = proc.stdout
     rendered = add_heading_ids(rendered)
     rendered = rendered.replace("<table>", '<div class="table-wrap"><table>')
@@ -406,30 +407,30 @@ def build_page(rendered: str, title: str, dark: bool) -> str:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog=APP_ID,
-        description="Visor de Markdown minimalista: solo el documento.",
+        description="Minimalist Markdown viewer: the document only.",
         epilog=(
-            "Teclas:\n"
-            "  ↑/↓ ................ desplazar tres líneas\n"
-            "  PgUp/PgDn ........... una página\n"
-            "  Espacio ............. página abajo (Shift+Espacio: arriba)\n"
-            "  Home/End ............ inicio / final\n"
-            "  i ................... invertir colores (modo oscuro)\n"
-            "  + / - ............... zoom de todo el documento\n"
-            "  w ................... ancho de lectura / ancho completo\n"
-            "  h ................... encoger para que quepa a lo alto\n"
-            "  0 ................... restablecer zoom y ancho\n"
-            "  q / Esc ............. cerrar\n"
+            "Keys:\n"
+            "  Up/Down ............. scroll three lines\n"
+            "  PgUp/PgDn ........... one page\n"
+            "  Space ............... page down (Shift+Space: page up)\n"
+            "  Home/End ............ top / bottom\n"
+            "  i ................... invert colors (dark mode)\n"
+            "  + / - ............... zoom the whole document\n"
+            "  w ................... reading width / full width\n"
+            "  h ................... shrink to fit window height\n"
+            "  0 ................... reset zoom and width\n"
+            "  q / Esc ............. close\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "file",
         nargs="?",
-        help="archivo Markdown (por defecto lee stdin; '-' también lee stdin)",
+        help="Markdown file (defaults to stdin; '-' also reads stdin)",
     )
     parser.add_argument(
         "-d", "--dark", action="store_true",
-        help="empezar con fondo oscuro (la tecla i lo alterna)",
+        help="start with a dark background (press i to toggle)",
     )
     parser.add_argument(
         "-V", "--version", action="version", version=f"%(prog)s {__version__}",
@@ -440,8 +441,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def read_source(arg: str | None) -> tuple[str, Path | None, str]:
     if arg is None or arg == "-":
         if arg is None and sys.stdin.isatty():
-            sys.exit("visormd: falta el archivo (o pasa Markdown por stdin). "
-                     "Prueba: visormd --help")
+            sys.exit("visormd: missing file (or pipe Markdown via stdin). "
+                     "Try: visormd --help")
         data = sys.stdin.buffer.read()
         return data.decode("utf-8", "replace").lstrip("\ufeff"), None, "stdin"
 
@@ -451,13 +452,14 @@ def read_source(arg: str | None) -> tuple[str, Path | None, str]:
         if candidate.is_file():
             path = candidate
         else:
-            sys.exit(f"visormd: {path} es un directorio (no contiene README.md)")
+            sys.exit(f"visormd: {path} is a directory "
+                     "(it does not contain README.md)")
     if not path.is_file():
-        sys.exit(f"visormd: no existe el archivo: {path}")
+        sys.exit(f"visormd: file not found: {path}")
     try:
         data = path.read_bytes()
     except OSError as exc:
-        sys.exit(f"visormd: no se pudo leer {path}: {exc}")
+        sys.exit(f"visormd: could not read {path}: {exc}")
     return data.decode("utf-8", "replace").lstrip("\ufeff"), path.resolve(), path.name
 
 

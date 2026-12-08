@@ -115,7 +115,7 @@ oscuro viven solo durante la sesión.
 - No tiene búsqueda, índice ni edición: es solo un visor.
 - `h` no amplía documentos que ya caben a lo alto; solo los encoge.
 - Las teclas requieren que la ventana tenga el foco.
-- La ayuda de línea de comandos y los mensajes de error están en español.
+- La ayuda de línea de comandos y los mensajes de error están en inglés.
 
 ## Licencia
 

@@ -114,7 +114,6 @@ mode live only for the session.
 - No search, outline or editing: it is a viewer only.
 - `h` does not enlarge documents that already fit vertically; it only shrinks.
 - Keys require the window to be focused.
-- The built-in command-line help and error messages are currently in Spanish.
 
 ## License
 
