@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""visormd — a minimalist Markdown viewer.
+
+Renders a Markdown file with cmark-gfm inside a GTK3/WebKit2 window that
+contains nothing but the document. Keyboard only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import re
+import subprocess
+import sys
+import webbrowser
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("WebKit2", "4.1")
+from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
+
+__version__ = "1.3"
+
+APP_ID = "visormd"
+PAGE_BG_LIGHT = "#fcfbf8"
+PAGE_BG_DARK = "#0f1011"
+WINDOW_WIDTH = 880
+WINDOW_HEIGHT = 940
+DEFAULT_FONT_SIZE = 20
+MIN_ZOOM = 0.25
+MAX_ZOOM = 3.0
+ZOOM_STEP = 1.1
+
+KEY_COMMANDS = {
+    Gdk.KEY_Up: "ArrowUp",
+    Gdk.KEY_Down: "ArrowDown",
+    Gdk.KEY_Page_Up: "PageUp",
+    Gdk.KEY_Page_Down: "PageDown",
+    Gdk.KEY_Home: "Home",
+    Gdk.KEY_End: "End",
+    Gdk.KEY_space: " ",
+    Gdk.KEY_i: "i",
+    Gdk.KEY_I: "I",
+    Gdk.KEY_plus: "+",
+    Gdk.KEY_equal: "=",
+    Gdk.KEY_KP_Add: "+",
+    Gdk.KEY_minus: "-",
+    Gdk.KEY_underscore: "_",
+    Gdk.KEY_KP_Subtract: "-",
+    Gdk.KEY_0: "0",
+    Gdk.KEY_KP_0: "0",
+    Gdk.KEY_w: "w",
+    Gdk.KEY_W: "W",
+    Gdk.KEY_h: "h",
+    Gdk.KEY_H: "H",
+}
+
+CMARK_ARGS = [
+    "cmark-gfm",
+    "--unsafe",
+    "--smart",
+    "-e", "tagfilter",
+    "-e", "footnotes",
+    "-e", "table",
+    "-e", "strikethrough",
+    "-e", "autolink",
+    "-e", "tasklist",
+]
+
+CSS = """
+:root {
+  --bg: #fcfbf8;
+  --fg: #17181a;
+  --muted: #62646a;
+  --rule: #e2e0da;
+  --soft: #f3f1ec;
+  --accent: #1257a8;
+  --underline: rgba(18, 87, 168, 0.32);
+}
+html.dark {
+  --bg: #0f1011;
+  --fg: #e8e6e1;
+  --muted: #9b9da2;
+  --rule: #2a2c2f;
+  --soft: #191b1d;
+  --accent: #8ab4f8;
+  --underline: rgba(138, 180, 248, 0.4);
+  color-scheme: dark;
+}
+html {
+  font-size: __FONT_SIZE__px;
+  background: var(--bg);
+  color-scheme: light;
+}
+::-webkit-scrollbar { width: 0; height: 0; }
+* { scrollbar-width: none; }
+::selection { background: var(--accent); color: var(--bg); }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "Adwaita Sans", "Inter", "Helvetica Neue", "Liberation Sans", sans-serif;
+  font-size: 1rem;
+  line-height: 1.68;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow-wrap: break-word;
+}
+article {
+  max-width: 68ch;
+  margin: 0 auto;
+  padding: 3.4rem 2rem 45vh;
+}
+html.wide article { max-width: none; }
+h1, h2, h3, h4, h5, h6 {
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  margin: 2em 0 0.55em;
+  scroll-margin-top: 2.5rem;
+}
+h1 {
+  font-size: 2.35rem;
+  letter-spacing: -0.03em;
+  margin-top: 0;
+  margin-bottom: 0.8em;
+}
+h2 { font-size: 1.62rem; margin-top: 2.2em; }
+h3 { font-size: 1.28rem; }
+h4 { font-size: 1.08rem; }
+h5 {
+  font-size: 0.96rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  font-weight: 600;
+}
+h6 { font-size: 0.9rem; color: var(--muted); font-weight: 600; }
+p { margin: 0 0 1.05em; }
+a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+  text-decoration-color: var(--underline);
+}
+a:hover { text-decoration-color: currentColor; }
+strong { font-weight: 650; }
+del { color: var(--muted); }
+hr {
+  border: 0;
+  border-top: 1px solid var(--rule);
+  margin: 2.6em 0;
+}
+code, kbd, samp, pre {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", "Adwaita Mono",
+    "Liberation Mono", monospace;
+}
+:not(pre) > code {
+  font-size: 0.86em;
+  background: var(--soft);
+  padding: 0.14em 0.38em;
+  border-radius: 5px;
+}
+pre {
+  background: var(--soft);
+  border-radius: 8px;
+  padding: 0.95em 1.1em;
+  margin: 1.4em 0;
+  overflow-x: auto;
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+pre code {
+  padding: 0;
+  background: none;
+  font-size: 1em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+blockquote {
+  margin: 1.5em 0;
+  padding: 0.15em 0 0.15em 1.15em;
+  border-left: 2px solid var(--rule);
+  color: var(--muted);
+}
+blockquote > :last-child { margin-bottom: 0; }
+ul, ol { margin: 0 0 1.1em; padding-left: 1.45em; }
+li { margin: 0.28em 0; }
+li > p { margin-bottom: 0.4em; }
+li::marker { color: var(--muted); }
+li:has(> input[type="checkbox"]) { list-style: none; }
+li:has(> input[type="checkbox"]) > p {
+  display: inline;
+  margin: 0;
+}
+li > input[type="checkbox"] {
+  margin: 0 0.5em 0 -1.3em;
+  vertical-align: middle;
+  accent-color: var(--accent);
+}
+.table-wrap { margin: 1.6em 0; overflow-x: auto; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+th, td {
+  padding: 0.45em 0.8em;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  border-bottom: 1px solid var(--rule);
+}
+th {
+  font-weight: 650;
+  border-bottom-color: var(--muted);
+}
+tr:last-child td { border-bottom: none; }
+img { max-width: 100%; height: auto; display: block; margin: 1.6em auto; }
+figure { margin: 1.6em 0; }
+figcaption { font-size: 0.85rem; color: var(--muted); text-align: center; }
+kbd {
+  font-size: 0.8em;
+  border: 1px solid var(--rule);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  padding: 0.05em 0.35em;
+}
+sup, sub { line-height: 0; }
+.footnotes {
+  margin-top: 3em;
+  padding-top: 1.2em;
+  border-top: 1px solid var(--rule);
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+.footnotes ol { padding-left: 1.4em; }
+.footnote-backref { text-decoration: none; }
+details { margin: 1.2em 0; }
+summary { cursor: pointer; }
+"""
+
+JS = """
+(() => {
+  const root = document.documentElement;
+
+  const post = (msg) => {
+    if (window.webkit && window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.visormd) {
+      window.webkit.messageHandlers.visormd.postMessage(msg);
+    }
+  };
+
+  const lineHeight = () => {
+    const style = getComputedStyle(document.body);
+    let lh = parseFloat(style.lineHeight);
+    if (!isFinite(lh)) lh = parseFloat(style.fontSize) * 1.7;
+    return lh;
+  };
+  const step = () => Math.max(40, lineHeight() * 3);
+  const page = () => Math.max(200, window.innerHeight * 0.9);
+
+  const handleCommand = (key, shiftKey) => {
+    let handled = true;
+
+    if (key === "ArrowDown") {
+      window.scrollBy(0, step());
+    } else if (key === "ArrowUp") {
+      window.scrollBy(0, -step());
+    } else if (key === "PageDown" || (key === " " && !shiftKey)) {
+      window.scrollBy(0, page());
+    } else if (key === "PageUp" || (key === " " && shiftKey)) {
+      window.scrollBy(0, -page());
+    } else if (key === "Home") {
+      window.scrollTo(0, 0);
+    } else if (key === "End") {
+      window.scrollTo(0, document.body.scrollHeight);
+    } else if (key === "i" || key === "I") {
+      root.classList.toggle("dark");
+    } else if (key === "+" || key === "=") {
+      post("zoom-in");
+    } else if (key === "-" || key === "_") {
+      post("zoom-out");
+    } else if (key === "0") {
+      root.classList.remove("wide");
+      post("zoom-reset");
+    } else if (key === "w" || key === "W") {
+      root.classList.toggle("wide");
+    } else if (key === "h" || key === "H") {
+      post("fit-height");
+    } else if (key === "q" || key === "Escape") {
+      post("quit");
+    } else {
+      handled = false;
+    }
+
+    return handled;
+  };
+
+  // Fallback usado desde GTK cuando la ventana tiene el foco pero el WebView
+  // no: permite que `i`, zoom, ancho, etc. funcionen siempre.
+  window.visormdCommand = handleCommand;
+
+  window.addEventListener("keydown", (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (handleCommand(event.key, event.shiftKey)) event.preventDefault();
+  }, { passive: false });
+
+  document.addEventListener("click", (event) => {
+    const anchor = event.target instanceof Element
+      ? event.target.closest("a") : null;
+    if (!anchor) return;
+    const raw = anchor.getAttribute("href") || "";
+    if (raw.startsWith("#")) {
+      const target = document.getElementById(decodeURIComponent(raw.slice(1)));
+      if (target) {
+        event.preventDefault();
+        target.scrollIntoView();
+      }
+      return;
+    }
+    event.preventDefault();
+    post("open " + anchor.href);
+  });
+})();
+"""
+
+HEADING_RE = re.compile(r"<h([1-6])>(.*?)</h\1>", re.S)
+TAG_RE = re.compile(r"<[^>]*>")
+
+
+def slugify(text: str) -> str:
+    value = text.strip().lower()
+    value = re.sub(r"[^\w\s-]", "", value)
+    value = re.sub(r"\s+", "-", value)
+    value = re.sub(r"-{2,}", "-", value)
+    return value.strip("-") or "seccion"
+
+
+def add_heading_ids(rendered: str) -> str:
+    seen: dict[str, int] = {}
+
+    def replace(match: re.Match[str]) -> str:
+        level, inner = match.group(1), match.group(2)
+        text = html.unescape(TAG_RE.sub("", inner))
+        base = slugify(text)
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        anchor = base if count == 0 else f"{base}-{count}"
+        return f'<h{level} id="{anchor}">{inner}</h{level}>'
+
+    return HEADING_RE.sub(replace, rendered)
+
+
+def render_markdown(text: str) -> str:
+    try:
+        proc = subprocess.run(
+            CMARK_ARGS,
+            input=text,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        sys.exit(
+            "visormd: falta cmark-gfm.\n"
+            "Instálalo con: sudo pacman -S cmark-gfm"
+        )
+    if proc.returncode != 0:
+        sys.exit(f"visormd: cmark-gfm falló: {proc.stderr.strip()}")
+    rendered = proc.stdout
+    rendered = add_heading_ids(rendered)
+    rendered = rendered.replace("<table>", '<div class="table-wrap"><table>')
+    rendered = rendered.replace("</table>", "</table></div>")
+    return rendered
+
+
+def build_page(rendered: str, title: str, dark: bool) -> str:
+    theme = "dark" if dark else ""
+    css = CSS.replace("__FONT_SIZE__", str(DEFAULT_FONT_SIZE))
+    js = JS
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="es" class="' + theme + '">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{html.escape(title)}</title>\n"
+        f"<style>{css}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        f"<article>\n{rendered}\n</article>\n"
+        f"<script>{js}</script>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog=APP_ID,
+        description="Visor de Markdown minimalista: solo el documento.",
+        epilog=(
+            "Teclas:\n"
+            "  ↑/↓ ................ desplazar tres líneas\n"
+            "  PgUp/PgDn ........... una página\n"
+            "  Espacio ............. página abajo (Shift+Espacio: arriba)\n"
+            "  Home/End ............ inicio / final\n"
+            "  i ................... invertir colores (modo oscuro)\n"
+            "  + / - ............... zoom de todo el documento\n"
+            "  w ................... ancho de lectura / ancho completo\n"
+            "  h ................... encoger para que quepa a lo alto\n"
+            "  0 ................... restablecer zoom y ancho\n"
+            "  q / Esc ............. cerrar\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "file",
+        nargs="?",
+        help="archivo Markdown (por defecto lee stdin; '-' también lee stdin)",
+    )
+    parser.add_argument(
+        "-d", "--dark", action="store_true",
+        help="empezar con fondo oscuro (la tecla i lo alterna)",
+    )
+    parser.add_argument(
+        "-V", "--version", action="version", version=f"%(prog)s {__version__}",
+    )
+    return parser.parse_args(argv)
+
+
+def read_source(arg: str | None) -> tuple[str, Path | None, str]:
+    if arg is None or arg == "-":
+        if arg is None and sys.stdin.isatty():
+            sys.exit("visormd: falta el archivo (o pasa Markdown por stdin). "
+                     "Prueba: visormd --help")
+        data = sys.stdin.buffer.read()
+        return data.decode("utf-8", "replace").lstrip("\ufeff"), None, "stdin"
+
+    path = Path(arg).expanduser()
+    if path.is_dir():
+        candidate = path / "README.md"
+        if candidate.is_file():
+            path = candidate
+        else:
+            sys.exit(f"visormd: {path} es un directorio (no contiene README.md)")
+    if not path.is_file():
+        sys.exit(f"visormd: no existe el archivo: {path}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        sys.exit(f"visormd: no se pudo leer {path}: {exc}")
+    return data.decode("utf-8", "replace").lstrip("\ufeff"), path.resolve(), path.name
+
+
+def open_external(uri: str) -> None:
+    if uri.startswith(("http://", "https://", "mailto:")):
+        webbrowser.open(uri)
+
+
+def build_window(page: str, base_uri: str, title: str, dark: bool) -> Gtk.Window:
+    manager = WebKit2.UserContentManager()
+    manager.register_script_message_handler(APP_ID)
+
+    window = Gtk.Window(title=title)
+    window.set_default_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+    window.set_position(Gtk.WindowPosition.CENTER)
+
+    view = WebKit2.WebView.new_with_user_content_manager(manager)
+    view.load_html(page, base_uri)
+    view.set_zoom_level(1.0)
+
+    background = Gdk.RGBA()
+    background.parse(PAGE_BG_DARK if dark else PAGE_BG_LIGHT)
+    view.set_background_color(background)
+
+    settings = view.get_settings()
+    settings.set_enable_developer_extras(False)
+    settings.set_enable_back_forward_navigation_gestures(False)
+    settings.set_javascript_can_open_windows_automatically(False)
+    settings.set_enable_media(False)
+
+    def on_script_message(_manager, result) -> None:
+        message = result.get_js_value().to_string() or ""
+        if message == "quit":
+            Gtk.main_quit()
+        elif message == "zoom-in":
+            set_zoom(view.get_zoom_level() * ZOOM_STEP)
+        elif message == "zoom-out":
+            set_zoom(view.get_zoom_level() / ZOOM_STEP)
+        elif message == "zoom-reset":
+            set_zoom(1.0)
+        elif message == "fit-height":
+            eval_js("window.scrollTo(0, 0)")
+            fit_height()
+        elif message.startswith("open "):
+            open_external(message[5:].strip())
+
+    def eval_js(script: str, callback=None) -> None:
+        def on_done(webview, result, _user_data) -> None:
+            try:
+                value = webview.evaluate_javascript_finish(result)
+            except GLib.Error:
+                return
+            if callback is not None and value is not None:
+                callback(value.to_string())
+
+        view.evaluate_javascript(script, -1, None, None, None, on_done, None)
+
+    def set_zoom(level: float) -> None:
+        view.set_zoom_level(max(MIN_ZOOM, min(MAX_ZOOM, level)))
+
+    def fit_height(attempt: int = 0) -> None:
+        script = (
+            "(() => {"
+            " const a = document.querySelector('article');"
+            " if (!a) return JSON.stringify([window.innerHeight,"
+            " document.documentElement.scrollHeight]);"
+            " const pb = parseFloat(getComputedStyle(a).paddingBottom) || 0;"
+            " return JSON.stringify([window.innerHeight,"
+            " a.getBoundingClientRect().height - pb]);"
+            "})()"
+        )
+
+        def apply(raw: str) -> None:
+            try:
+                viewport, content = json.loads(raw)
+            except (TypeError, ValueError):
+                return
+            if content <= 0:
+                return
+            current = view.get_zoom_level()
+            if content <= viewport or current <= MIN_ZOOM:
+                return
+            target = max(MIN_ZOOM, current * (viewport / content))
+            if target >= current - 0.005:
+                return
+            set_zoom(target)
+            if attempt < 3:
+                GLib.timeout_add(140, lambda: fit_height(attempt + 1))
+
+        eval_js(script, apply)
+
+    def on_decide_policy(_view, decision, decision_type) -> bool:
+        if decision_type != WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            return False
+        action = decision.get_navigation_action()
+        uri = action.get_request().get_uri() or ""
+        if (action.get_navigation_type() == WebKit2.NavigationType.LINK_CLICKED
+                and uri.startswith(("http://", "https://", "mailto:"))):
+            open_external(uri)
+            return True
+        return False
+
+    def on_context_menu(_view, _menu, _event) -> bool:
+        return True
+
+    def focus_document() -> bool:
+        window.set_focus(view)
+        view.grab_focus()
+        return False
+
+    def on_key_press(_widget, event) -> bool:
+        if event.keyval in (Gdk.KEY_q, Gdk.KEY_Escape):
+            Gtk.main_quit()
+            return True
+        if view.has_focus():
+            return False
+        command = KEY_COMMANDS.get(event.keyval)
+        if command is None:
+            return False
+        shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        focus_document()
+        eval_js(
+            "window.visormdCommand(" + json.dumps(command) + ", "
+            + ("true" if shift else "false") + ")"
+        )
+        return True
+
+    def on_focus_in(_widget, _event) -> bool:
+        focus_document()
+        GLib.timeout_add(80, focus_document)
+        return False
+
+    def on_load_changed(_view, event) -> None:
+        if event == WebKit2.LoadEvent.FINISHED:
+            focus_document()
+
+    manager.connect(f"script-message-received::{APP_ID}", on_script_message)
+    view.connect("decide-policy", on_decide_policy)
+    view.connect("context-menu", on_context_menu)
+    view.connect("load-changed", on_load_changed)
+
+    window.add(view)
+    window.connect("key-press-event", on_key_press)
+    window.connect("focus-in-event", on_focus_in)
+    window.connect("destroy", Gtk.main_quit)
+
+    window.show_all()
+    window.present()
+    focus_document()
+    GLib.timeout_add(120, focus_document)
+    return window
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    text, source, name = read_source(args.file)
+    rendered = render_markdown(text)
+    page = build_page(rendered, name, args.dark)
+    if source is not None:
+        base_uri = source.parent.as_uri().rstrip("/") + "/"
+    else:
+        base_uri = Path.cwd().as_uri().rstrip("/") + "/"
+
+    GLib.set_prgname(APP_ID)
+    GLib.set_application_name(APP_ID)
+    Gdk.set_program_class(APP_ID)
+    Gtk.init([])
+
+    build_window(page, base_uri, name, args.dark)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
