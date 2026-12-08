@@ -1,6 +1,6 @@
 # visormd
 
-**English** · [Español](README.es.md)
+**English** · [Español](README.es.md) · [Website](https://davebombadil.github.io/visormd/) · [Releases](https://github.com/DaveBombadil/visormd/releases)
 
 A minimalist Markdown viewer for Linux. It opens a window that contains only the
 rendered document: no buttons, no menu, no status bar, no scrollbar. Keyboard
