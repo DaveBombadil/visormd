@@ -124,10 +124,13 @@
         <div class="install-row">
           <div>
             <h2>Install</h2>
-            <pre><code>git clone https://github.com/DaveBombadil/visormd.git
+            <pre><code># Arch / Omarchy dependencies
+sudo pacman -S python-gobject webkit2gtk-4.1 cmark-gfm
+
+git clone https://github.com/DaveBombadil/visormd.git
 cd visormd
 make install</code></pre>
-            <p class="note">Installs to <code>~/.local/bin</code>. Requires Python 3, GTK 3, PyGObject, WebKit2GTK 4.1 and cmark-gfm. Tested on Arch/Omarchy with Hyprland and Wayland.</p>
+            <p class="note">On other distributions, install the equivalent Python 3, GTK 3, PyGObject, WebKit2GTK 4.1 and cmark-gfm packages first. Installs to <code>~/.local/bin</code>. Tested on Arch/Omarchy with Hyprland and Wayland.</p>
             <p><a href="https://github.com/DaveBombadil/visormd/blob/main/README.md">English README</a> · <a href="https://github.com/DaveBombadil/visormd/blob/main/README.es.md">README en español</a></p>
           </div>
           <div>

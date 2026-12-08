@@ -27,16 +27,19 @@ Linux with:
 - WebKit2GTK 4.1
 - [`cmark-gfm`](https://github.com/github/cmark-gfm)
 
-Tested on Omarchy/Arch with Hyprland and Wayland. On Arch/Omarchy:
+Tested on Omarchy/Arch with Hyprland and Wayland. On other distributions,
+install the equivalent Gtk 3, WebKit2GTK 4.1, PyGObject and `cmark-gfm`
+packages; package names vary.
+
+## Installation
+
+Install the runtime dependencies first (Arch/Omarchy):
 
 ```sh
 sudo pacman -S python-gobject webkit2gtk-4.1 cmark-gfm
 ```
 
-On other distributions, install the equivalent Gtk 3, WebKit2GTK 4.1, PyGObject
-and `cmark-gfm` packages. Package names vary by distribution.
-
-## Installation
+Then clone and install:
 
 ```sh
 git clone https://github.com/DaveBombadil/visormd.git
