@@ -181,6 +181,31 @@ class ErrorSeamTests(unittest.TestCase):
         self.assertIn("file not found", stderr.getvalue())
 
 
+class DecorationTests(unittest.TestCase):
+    def test_slugify_matches_github_gfm(self) -> None:
+        self.assertEqual(visormd.slugify("A & B"), "a--b")
+        self.assertEqual(visormd.slugify("A -- B"), "a----b")
+        self.assertEqual(visormd.slugify("C++"), "c")
+
+    def test_decorate_adds_heading_ids_and_wraps_tables(self) -> None:
+        rendered = '<h2>A &amp; B</h2><table><tr><td>x</td></tr></table>'
+        decorated = visormd.decorate(rendered)
+        self.assertIn('<h2 id="a--b">', decorated)
+        self.assertIn('<div class="table-wrap"><table>', decorated)
+        self.assertIn("</table></div>", decorated)
+
+    def test_wrap_tables_is_a_named_transform(self) -> None:
+        self.assertEqual(
+            visormd.wrap_tables("<table></table>"),
+            '<div class="table-wrap"><table></table></div>',
+        )
+
+    def test_duplicate_headings_get_suffixes(self) -> None:
+        rendered = visormd.add_heading_ids("<h1>Uno</h1><h2>Uno</h2>")
+        self.assertIn('id="uno"', rendered)
+        self.assertIn('id="uno-1"', rendered)
+
+
 class BuildPageTests(unittest.TestCase):
     def test_light_page_has_single_source_background_and_no_lang(self) -> None:
         page = visormd.build_page("<p>x</p>", "doc", False)

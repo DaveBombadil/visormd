@@ -417,6 +417,15 @@ def add_heading_ids(rendered: str) -> str:
     return HEADING_RE.sub(replace, rendered)
 
 
+def wrap_tables(rendered: str) -> str:
+    rendered = rendered.replace("<table>", '<div class="table-wrap"><table>')
+    return rendered.replace("</table>", "</table></div>")
+
+
+def decorate(rendered: str) -> str:
+    return wrap_tables(add_heading_ids(rendered))
+
+
 def render_markdown(text: str) -> str:
     try:
         proc = subprocess.run(
@@ -435,11 +444,7 @@ def render_markdown(text: str) -> str:
         ) from None
     if proc.returncode != 0:
         raise VisormdError(f"cmark-gfm failed: {proc.stderr.strip()}")
-    rendered = proc.stdout
-    rendered = add_heading_ids(rendered)
-    rendered = rendered.replace("<table>", '<div class="table-wrap"><table>')
-    rendered = rendered.replace("</table>", "</table></div>")
-    return rendered
+    return decorate(proc.stdout)
 
 
 def build_page(rendered: str, title: str, dark: bool) -> str:
