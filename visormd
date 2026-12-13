@@ -25,7 +25,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 
 APP_ID = "visormd"
 PAGE_BG_LIGHT = "#fcfbf8"
@@ -327,6 +327,10 @@ JS = """
   const step = () => Math.max(40, lineHeight() * 3);
   const page = () => Math.max(200, window.innerHeight * 0.9);
 
+  // Position of the document as this page asked for it. null means "ask the
+  // document". See the wheel handler at the end of this block for why.
+  let wheelY = null;
+
   const handleCommand = (key, shiftKey) => {
     let handled = true;
 
@@ -360,6 +364,9 @@ JS = """
       handled = false;
     }
 
+    // Anything that scrolls by another route invalidates the cached position.
+    if (handled) wheelY = null;
+
     return handled;
   };
 
@@ -375,10 +382,24 @@ JS = """
   // WebKitGTK can stop native wheel scrolling after the window loses focus
   // even while wheel events keep arriving. Scroll explicitly so the viewer
   // still responds to an inactive window's wheel or trackpad.
+  //
+  // A trackpad arrives as many small deltas, and on this stack a relative
+  // scroll loses a pixel per call in one direction only: scrollBy(0, +2) sixty
+  // times moves 60 px while scrollBy(0, -2) moves -180 px, so scrolling down
+  // crawls and scrolling up races. Absolute targets land exactly (±2 -> ±120),
+  // so the position this page asked for is remembered here and only re-read
+  // from the document when something else moved it.
   window.addEventListener("wheel", (event) => {
     if (event.ctrlKey) return;
     event.preventDefault();
-    window.scrollBy(0, event.deltaY);
+    const max = Math.max(0, document.documentElement.scrollHeight
+                            - window.innerHeight);
+    const base = (wheelY === null || Math.abs(window.scrollY - wheelY) > 2)
+      ? window.scrollY : wheelY;
+    const unit = event.deltaMode === 1 ? lineHeight()
+      : event.deltaMode === 2 ? page() : 1;
+    wheelY = Math.min(max, Math.max(0, base + event.deltaY * unit));
+    window.scrollTo(0, wheelY);
   }, { passive: false });
 
   document.addEventListener("click", (event) => {
