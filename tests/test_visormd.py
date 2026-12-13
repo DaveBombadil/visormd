@@ -220,5 +220,32 @@ class BuildPageTests(unittest.TestCase):
         self.assertIn(visormd.PAGE_BG_DARK, page)
 
 
+class PageHasContentTests(unittest.TestCase):
+    """The snapshot read-back is what decides whether to reload the page."""
+
+    def surface(self, ink: bool) -> object:
+        import cairo
+
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 200, 120)
+        ctx = cairo.Context(surface)
+        ctx.set_source_rgb(1, 1, 1)
+        ctx.paint()
+        if ink:
+            ctx.set_source_rgb(0, 0, 0)
+            ctx.rectangle(10, 10, 120, 20)
+            ctx.fill()
+        surface.flush()
+        return surface
+
+    def test_flat_background_is_not_content(self) -> None:
+        self.assertFalse(visormd.page_has_content(self.surface(ink=False)))
+
+    def test_painted_text_is_content(self) -> None:
+        self.assertTrue(visormd.page_has_content(self.surface(ink=True)))
+
+    def test_unreadable_surface_is_not_blank(self) -> None:
+        self.assertTrue(visormd.page_has_content(object()))
+
+
 if __name__ == "__main__":
     unittest.main()

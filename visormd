@@ -25,7 +25,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
 
-__version__ = "1.4.3"
+__version__ = "1.6.0"
 
 APP_ID = "visormd"
 PAGE_BG_LIGHT = "#fcfbf8"
@@ -403,6 +403,43 @@ JS = """
 HEADING_RE = re.compile(r"<h([1-6])>(.*?)</h\1>", re.S)
 TAG_RE = re.compile(r"<[^>]*>")
 
+# Share of sampled pixels that must differ from the page background before a
+# snapshot counts as painted. A blank page scores 0; a page with one line of
+# text scores a few percent.
+MIN_INK = 0.002
+
+
+def page_has_content(surface: object) -> bool:
+    """Whether a snapshot holds more than a flat background colour.
+
+    WebKitGTK hands back a cairo image surface; anything else is unreadable
+    here, and an unreadable surface must not be mistaken for a blank page.
+    """
+    try:
+        import cairo  # noqa: PLC0415 - optional, only needed to inspect pixels
+    except ImportError:
+        return True
+    if not isinstance(surface, cairo.ImageSurface):
+        return True
+    surface.flush()
+    width, height, stride = (
+        surface.get_width(), surface.get_height(), surface.get_stride()
+    )
+    if width < 2 or height < 2:
+        return False
+    data = bytes(surface.get_data())
+    counts: dict[bytes, int] = {}
+    total = 0
+    for y in range(0, height, 4):
+        row = y * stride
+        for x in range(0, width, 4):
+            pixel = data[row + x * 4: row + x * 4 + 3]
+            counts[pixel] = counts.get(pixel, 0) + 1
+            total += 1
+    if not total:
+        return False
+    return (total - max(counts.values())) / total >= MIN_INK
+
 
 def slugify(text: str) -> str:
     value = text.strip().lower()
@@ -565,6 +602,15 @@ class Viewer:
 
     def __init__(self, page: str, base_uri: str, title: str, dark: bool) -> None:
         self.dark = dark
+        self.page = page
+        self.base_uri = base_uri
+        # Whether the recovery reload has been spent. WebKitGTK can drop the
+        # first frame of a view that was still unrealised when its page started
+        # loading, and then nothing is painted at all: no text, no background,
+        # just an empty window. The page is only loaded once the view has a
+        # surface, and the result is checked below.
+        self._reloaded = False
+        self._load_finished = False
         self._manager = WebKit2.UserContentManager()
         self._manager.register_script_message_handler(APP_ID)
 
@@ -573,7 +619,6 @@ class Viewer:
         self.window.set_position(Gtk.WindowPosition.CENTER)
 
         self.view = WebKit2.WebView.new_with_user_content_manager(self._manager)
-        self.view.load_html(page, base_uri)
         self.view.set_zoom_level(1.0)
         self._set_background(dark)
 
@@ -582,6 +627,16 @@ class Viewer:
         settings.set_enable_back_forward_navigation_gestures(False)
         settings.set_javascript_can_open_windows_automatically(False)
         settings.set_enable_media(False)
+        # Draw the page on the CPU. WebKitGTK's GPU path (dmabuf + tiled raster)
+        # on this Intel Xe machine goes wrong after a while: the text starts to
+        # flicker, horizontal bands appear, and then the document stops being
+        # painted while the widget background still is. Software rendering
+        # measured ~30% more CPU on a 62 KB document, looks the same, and opens
+        # no /dev/dri or dmabuf handles at all.
+        settings.set_property(
+            "hardware-acceleration-policy",
+            WebKit2.HardwareAccelerationPolicy.NEVER,
+        )
 
         self._manager.connect(
             f"script-message-received::{APP_ID}", self._on_script_message
@@ -589,6 +644,8 @@ class Viewer:
         self.view.connect("decide-policy", self._on_decide_policy)
         self.view.connect("context-menu", self._on_context_menu)
         self.view.connect("load-changed", self._on_load_changed)
+        self.view.connect("load-failed", self._on_load_failed)
+        self.view.connect("web-process-terminated", self._on_web_process_terminated)
         self.window.add(self.view)
         self.window.connect("key-press-event", self._on_key_press)
         self.window.connect("focus-in-event", self._on_focus_in)
@@ -598,6 +655,10 @@ class Viewer:
         self.window.present()
         self._focus_document()
         GLib.timeout_add(120, self._focus_document)
+        # Only once the view has a surface of its own: a page loaded before the
+        # widget is realised loads fine but its first frame may never be
+        # presented, leaving a black window that no key or resize recovers.
+        GLib.idle_add(self._load_page)
 
     def apply(self, command: Command) -> None:
         match command:
@@ -719,9 +780,69 @@ class Viewer:
         GLib.timeout_add(80, self._focus_document)
         return False
 
+    def _load_page(self) -> bool:
+        self._load_finished = False
+        self.view.load_html(self.page, self.base_uri)
+        GLib.timeout_add(1000, self._watch_first_frame)
+        return False
+
+    def _on_load_failed(self, _view, _event, failing_uri, error) -> bool:
+        print(
+            f"visormd: could not load the page ({failing_uri}): {error.message}",
+            file=sys.stderr,
+        )
+        return False
+
+    def _on_web_process_terminated(self, _view, _reason) -> None:
+        # The page went with the process: load it again rather than leaving an
+        # empty window behind.
+        print("visormd: the web process ended; loading the page again",
+              file=sys.stderr)
+        self._load_page()
+
     def _on_load_changed(self, _view, event) -> None:
         if event == WebKit2.LoadEvent.FINISHED:
+            self._load_finished = True
             self._focus_document()
+
+    # WebKitGTK can finish a load without ever presenting the page: the window
+    # stays blank and no key or resize brings it back. Nothing on screen says
+    # so, and the widget's own `draw` signal is no proof — it paints the
+    # configured background colour even when the document never rendered. The
+    # page is read back instead, and loaded once more if it comes out empty.
+    def _watch_first_frame(self, waited: int = 0) -> bool:
+        if not self._load_finished and waited < 20:
+            GLib.timeout_add(1000, lambda: self._watch_first_frame(waited + 1))
+            return False
+        self._verify_page()
+        return False
+
+    def _verify_page(self) -> None:
+        def on_snapshot(view, result, _user_data) -> None:
+            try:
+                surface = view.get_snapshot_finish(result)
+            except GLib.Error as exc:
+                print(
+                    f"visormd: could not read the page back ({exc.message})",
+                    file=sys.stderr,
+                )
+                surface = None
+            if surface is not None and page_has_content(surface):
+                return
+            if self._reloaded:
+                return
+            self._reloaded = True
+            print("visormd: the page never painted; loading it again",
+                  file=sys.stderr)
+            self._load_page()
+
+        self.view.get_snapshot(
+            WebKit2.SnapshotRegion.VISIBLE,
+            WebKit2.SnapshotOptions.NONE,
+            None,
+            on_snapshot,
+            None,
+        )
 
 
 def main(argv: list[str]) -> int:
